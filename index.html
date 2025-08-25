@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>臨時スタッフ給与支払アプリ</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Inter Font -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <!-- Firebase CDN -->
+  <script type="module" src="https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js"></script>
+  <script type="module" src="https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js"></script>
+  <script type="module" src="https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      overflow-x: hidden;
+    }
+  </style>
+</head>
+<body class="bg-gray-100 p-4">
+  <div id="root" class="flex justify-center items-center min-h-screen">
+    <!-- アプリのコンテンツがここに動的に挿入されます -->
+    <div id="loading-screen" class="text-xl font-semibold text-gray-700">読み込み中...</div>
+  </div>
+
+  <div id="modal-container"></div>
+
+  <script type="module">
+    // Firebaseのインポート
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, collection, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // このオンライン環境で自動的に設定される変数です。
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+    
+    // グローバル変数の定義
+    let db;
+    let auth;
+    let userId;
+
+    let staffList = [];
+    let payments = [];
+    let facilities = [];
+    let rateSettings = {};
+    let tempPayment = {
+      staffId: '',
+      workDate: '',
+      paymentCount: '',
+      paymentAmount: '',
+      transportationCost: '',
+      notes: '',
+      facilityId: '',
+    };
+    let currentPage = 'input';
+    let selectedMonth = new Date().toISOString().slice(0, 7);
+
+    // モーダル表示関数
+    const showModal = (message) => {
+      const modalContainer = document.getElementById('modal-container');
+      modalContainer.innerHTML = `
+        <div class="fixed inset-0 bg-gray-600 bg-opacity-50 overflow-y-auto h-full w-full z-50 flex items-center justify-center">
+          <div class="relative p-5 border w-96 shadow-lg rounded-md bg-white">
+            <div class="mt-3 text-center">
+              <h3 class="text-lg leading-6 font-medium text-gray-900">${message}</h3>
+              <div class="mt-2 px-7 py-3">
+                <button id="modal-close-btn" class="mt-5 w-full rounded-md border border-transparent shadow-sm px-4 py-2 bg-indigo-600 text-base font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:text-sm">
+                  閉じる
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById('modal-close-btn').onclick = () => {
+        modalContainer.innerHTML = '';
+      };
+    };
+
+    // Firebaseの初期化と認証
+    const initializeFirebase = async () => {
+      try {
+        const app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getFirestore(app);
+
+        // 認証状態の変更を監視し、データ読み込みを開始
+        onAuthStateChanged(auth, async (user) => {
+          if (user) {
+            userId = user.uid;
+            console.log("Firebase authenticated. User ID:", userId);
+            setupFirestoreListeners();
+          } else {
+            try {
+              if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+              } else {
+                await signInAnonymously(auth);
+              }
+            } catch (error) {
+              console.error("Firebase Auth Error:", error);
+              showModal("認証に失敗しました。アプリをリロードしてください。");
+            }
+          }
+        });
+      } catch (error) {
+        console.error("Firebase Initialization Error:", error);
+        showModal("Firebaseの初期化に失敗しました。アプリをリロードしてください。");
+      }
+    };
+
+    // Firestoreのリアルタイムリスナー設定
+    const setupFirestoreListeners = () => {
+      const staffCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/staffs`);
+      const paymentsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/payments`);
+      const facilitiesCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/facilities`);
+      const settingsDocRef = doc(db, `artifacts/${appId}/users/${userId}/settings/general`);
+      
+      let initialLoadCount = 0;
+      const totalListeners = 4;
+
+      const hideLoading = () => {
+        initialLoadCount++;
+        if (initialLoadCount === totalListeners) {
+          document.getElementById('loading-screen').remove();
+          renderApp();
+        }
+      };
+
+      onSnapshot(staffCollectionRef, (snapshot) => {
+        staffList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        hideLoading();
+        renderCurrentPage();
+      }, (error) => {
+        console.error("Error fetching staff data:", error);
+        showModal("スタッフデータの取得中にエラーが発生しました。");
+        hideLoading();
+      });
+
+      onSnapshot(paymentsCollectionRef, (snapshot) => {
+        payments = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        hideLoading();
+        renderCurrentPage();
+      }, (error) => {
+        console.error("Error fetching payments data:", error);
+        showModal("支払い履歴の取得中にエラーが発生しました。");
+        hideLoading();
+      });
+
+      onSnapshot(facilitiesCollectionRef, (snapshot) => {
+        facilities = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        hideLoading();
+        renderCurrentPage();
+      }, (error) => {
+        console.error("Error fetching facilities data:", error);
+        showModal("施設データの取得中にエラーが発生しました。");
+        hideLoading();
+      });
+
+      onSnapshot(settingsDocRef, (doc) => {
+        if (doc.exists()) {
+          const data = doc.data();
+          rateSettings = {
+            sessionRate: data.sessionRate || 1000,
+            transportationRate: data.transportationRate || 25,
+          };
+        }
+        hideLoading();
+        renderCurrentPage();
+      }, (error) => {
+        console.error("Error fetching settings:", error);
+        showModal("設定の取得中にエラーが発生しました。");
+        hideLoading();
+      });
+    };
+
+    // 距離計算のプレースホルダー関数
+    const calculateDistance = (address1, address2) => {
+      // 郵便番号に基づいて距離を返す仮のロジック
+      const distances = {
+        '160-0022': 15,
+        '150-0042': 18,
+        '100-0005': 10,
+      };
+      const staffPostalCode = (address1.match(/\d{3}-\d{4}/) || [])[0];
+      if (staffPostalCode && staffPostalCode in distances) {
+        return distances[staffPostalCode];
+      }
+      return 25; // デフォルト距離
+    };
+    
+    // 支払い合計を計算し、表示を更新
+    const updatePaymentCalculation = () => {
+      const paymentCount = Number(document.getElementById('payment-count')?.value) || 0;
+      const staffId = document.getElementById('staff-select')?.value;
+      const facilityId = document.getElementById('facility-select')?.value;
+
+      // 給与計算
+      const paymentAmount = paymentCount * (rateSettings.sessionRate || 0);
+
+      // 交通費計算
+      let transportationCost = 0;
+      const selectedStaff = staffList.find(s => s.id === staffId);
+      const selectedFacility = facilities.find(f => f.id === facilityId);
+      if (selectedStaff && selectedFacility && selectedStaff.address && selectedFacility.address && rateSettings.transportationRate) {
+        const distance = calculateDistance(selectedStaff.address, selectedFacility.address);
+        transportationCost = distance * rateSettings.transportationRate;
+      }
+      
+      const total = paymentAmount + transportationCost;
+      document.getElementById('payment-amount-display').value = `¥${paymentAmount.toLocaleString()}`;
+      document.getElementById('transportation-cost-display').value = `¥${transportationCost.toLocaleString()}`;
+      document.getElementById('total-payment-display').innerText = `支払い合計: ¥${total.toLocaleString()}`;
+
+      // グローバルな一時変数にも保存
+      tempPayment.paymentCount = paymentCount;
+      tempPayment.paymentAmount = paymentAmount;
+      tempPayment.transportationCost = transportationCost;
+    };
+
+    // ページコンテンツのレンダリング
+    const renderInputPage = () => {
+      return `
+        <div class="space-y-6">
+          <h2 class="text-2xl font-bold text-gray-800">入力</h2>
+          <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="col-span-1 md:col-span-2">
+                <label class="block text-sm font-medium text-gray-700 mb-1">スタッフ名</label>
+                <select id="staff-select" class="w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2">
+                  <option value="">スタッフを選択</option>
+                  ${staffList.map(staff => `<option value="${staff.id}">${staff.name}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">勤務日</label>
+                <input type="date" id="work-date-input" class="w-full rounded-md border-gray-300 shadow-sm p-2" />
+              </div>
+              <div class="col-span-1 md:col-span-2">
+                <label class="block text-sm font-medium text-gray-700 mb-1">施術回数</label>
+                <input type="number" id="payment-count" class="w-full rounded-md border-gray-300 shadow-sm p-2" placeholder="0" />
+              </div>
+              <div class="col-span-1 md:col-span-2">
+                <label class="block text-sm font-medium text-gray-700 mb-1">施設</label>
+                <select id="facility-select" class="w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2">
+                  <option value="">施設を選択</option>
+                  ${facilities.map(facility => `<option value="${facility.id}">${facility.name}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">給与（自動計算）</label>
+                <input type="text" id="payment-amount-display" class="w-full rounded-md border-gray-300 bg-gray-50 shadow-sm p-2" readonly />
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">交通費（自動計算）</label>
+                <input type="text" id="transportation-cost-display" class="w-full rounded-md border-gray-300 bg-gray-50 shadow-sm p-2" readonly />
+              </div>
+              <div class="col-span-1 md:col-span-2">
+                <label class="block text-sm font-medium text-gray-700 mb-1">備考</label>
+                <textarea id="notes-input" rows="2" class="w-full rounded-md border-gray-300 shadow-sm p-2"></textarea>
+              </div>
+            </div>
+            <div class="bg-indigo-50 p-4 rounded-lg mt-4 text-center">
+              <p class="text-sm font-medium text-indigo-800" id="total-payment-display">支払い合計: ¥0</p>
+            </div>
+            <button id="save-payment-btn" class="mt-6 w-full bg-indigo-600 text-white font-semibold py-3 px-4 rounded-xl shadow-lg hover:bg-indigo-700 transition-colors duration-300">
+              支払い内容を登録
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderHistoryPage = () => {
+      const staffNames = staffList.reduce((acc, staff) => ({ ...acc, [staff.id]: staff.name }), {});
+      const facilityNames = facilities.reduce((acc, facility) => ({ ...acc, [facility.id]: facility.name }), {});
+      
+      const monthlySummary = {};
+      payments.forEach(p => {
+        const month = p.workDateISO?.slice(0, 7);
+        if (month) {
+          if (!monthlySummary[month]) {
+            monthlySummary[month] = { totalPayment: 0, totalTransportation: 0 };
+          }
+          monthlySummary[month].totalPayment += p.paymentAmount || 0;
+          monthlySummary[month].totalTransportation += p.transportationCost || 0;
+        }
+      });
+      
+      const currentMonthSummary = monthlySummary[selectedMonth] || { totalPayment: 0, totalTransportation: 0 };
+      
+      const paymentsForMonth = payments
+        .filter(p => p.workDateISO?.startsWith(selectedMonth))
+        .sort((a, b) => new Date(b.workDateISO) - new Date(a.workDateISO));
+
+      return `
+        <div class="space-y-6">
+          <h2 class="text-2xl font-bold text-gray-800">履歴・集計</h2>
+          <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+            <label class="block text-sm font-medium text-gray-700 mb-2">月を選択</label>
+            <input type="month" id="month-select" value="${selectedMonth}" class="w-full md:w-1/2 rounded-md border-gray-300 shadow-sm p-2 mb-4" />
+
+            <div class="bg-indigo-50 p-4 rounded-lg text-center mb-4">
+              <p class="text-sm font-medium text-indigo-800">${selectedMonth.replace('-', '年')}月の合計</p>
+              <p class="text-xl font-bold text-indigo-800">給与: ¥${currentMonthSummary.totalPayment.toLocaleString()}</p>
+              <p class="text-xl font-bold text-indigo-800">交通費: ¥${currentMonthSummary.totalTransportation.toLocaleString()}</p>
+            </div>
+
+            <div class="flex gap-2 mb-4">
+              <button id="export-csv-btn" class="flex-1 bg-green-600 text-white font-semibold py-2 px-4 rounded-lg shadow hover:bg-green-700">
+                CSVエクスポート
+              </button>
+              <button id="export-pdf-btn" class="flex-1 bg-red-600 text-white font-semibold py-2 px-4 rounded-lg shadow hover:bg-red-700">
+                PDFエクスポート (開発中)
+              </button>
+            </div>
+            
+            <h3 class="text-xl font-semibold mt-6 mb-4">個別支払い履歴</h3>
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-50">
+                  <tr>
+                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">スタッフ名</th>
+                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">日付</th>
+                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">給与</th>
+                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">交通費</th>
+                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">施設</th>
+                  </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200">
+                  ${paymentsForMonth.map(p => `
+                    <tr>
+                      <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                        ${staffNames[p.staffId] || 'スタッフ情報なし'}
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        ${p.workDateISO}
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        ¥${(p.paymentAmount || 0).toLocaleString()}
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        ¥${(p.transportationCost || 0).toLocaleString()}
+                      </td>
+                      <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        ${facilityNames[p.facilityId] || '施設情報なし'}
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderSettingsPage = () => {
+      const staffListHtml = staffList.map(s => `
+        <li class="py-2 flex justify-between items-center">
+          <span class="text-gray-900 font-medium">スタッフ: ${s.name}</span>
+          <span class="text-gray-500 text-sm">住所: ${s.address}</span>
+        </li>
+      `).join('');
+      const facilitiesListHtml = facilities.map(f => `
+        <li class="py-2 flex justify-between items-center">
+          <span class="text-gray-900 font-medium">施設: ${f.name}</span>
+          <span class="text-gray-500 text-sm">住所: ${f.address}</span>
+        </li>
+      `).join('');
+      
+      return `
+        <div class="space-y-6">
+          <h2 class="text-2xl font-bold text-gray-800">設定</h2>
+          <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-200">
+            <h3 class="text-xl font-semibold mb-4">単価設定</h3>
+            <form id="rate-settings-form" class="space-y-4">
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">一人当たりの給与単価（円）</label>
+                <input type="number" name="sessionRate" value="${rateSettings.sessionRate}" class="w-full rounded-md border-gray-300 shadow-sm p-2" placeholder="1000" />
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">交通費単価（円/km）</label>
+                <input type="number" name="transportationRate" value="${rateSettings.transportationRate}" class="w-full rounded-md border-gray-300 shadow-sm p-2" placeholder="25" />
+              </div>
+              <button type="submit" class="w-full bg-purple-600 text-white font-semibold py-2 px-4 rounded-xl shadow-lg hover:bg-purple-700">
+                単価設定を保存
+              </button>
+            </form>
+
+            <h3 class="text-xl font-semibold mt-6 mb-4">スタッフ登録</h3>
+            <form id="staff-form" class="space-y-4">
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">スタッフ名</label>
+                <input type="text" name="staffName" class="w-full rounded-md border-gray-300 shadow-sm p-2" required />
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">スタッフ住所（例: 郵便番号 100-0005）</label>
+                <input type="text" name="staffAddress" class="w-full rounded-md border-gray-300 shadow-sm p-2" placeholder="自動交通費計算用" />
+              </div>
+              <button type="submit" class="w-full bg-blue-600 text-white font-semibold py-2 px-4 rounded-xl shadow-lg hover:bg-blue-700">
+                スタッフを登録
+              </button>
+            </form>
+
+            <h3 class="text-xl font-semibold mt-6 mb-4">施設登録</h3>
+            <form id="facility-form" class="space-y-4">
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">施設名</label>
+                <input type="text" name="facilityName" class="w-full rounded-md border-gray-300 shadow-sm p-2" required />
+              </div>
+              <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">施設住所（例: 郵便番号 150-0042）</label>
+                <input type="text" name="facilityAddress" class="w-full rounded-md border-gray-300 shadow-sm p-2" placeholder="交通費自動計算用" />
+              </div>
+              <button type="submit" class="w-full bg-teal-600 text-white font-semibold py-2 px-4 rounded-xl shadow-lg hover:bg-teal-700">
+                施設を登録
+              </button>
+            </form>
+            <h3 class="text-xl font-semibold mt-6 mb-4">登録済み一覧</h3>
+            <ul class="divide-y divide-gray-200">${staffListHtml}</ul>
+            <ul class="divide-y divide-gray-200 mt-4">${facilitiesListHtml}</ul>
+          </div>
+        </div>
+      `;
+    };
+
+    // UIの描画とイベントリスナーの設定
+    const renderApp = () => {
+      const root = document.getElementById('root');
+      root.innerHTML = `
+        <div class="w-full max-w-4xl bg-white rounded-2xl shadow-2xl p-6 md:p-8">
+          <h1 class="text-3xl font-bold text-center text-gray-800 mb-6">臨時スタッフ給与支払アプリ</h1>
+          <div class="flex justify-around mb-6 border-b border-gray-200">
+            <button id="nav-input" class="flex-1 py-3 text-lg font-medium transition-colors duration-300 border-b-2 ${currentPage === 'input' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-800'}">
+              入力
+            </button>
+            <button id="nav-history" class="flex-1 py-3 text-lg font-medium transition-colors duration-300 border-b-2 ${currentPage === 'history' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-800'}">
+              履歴・集計
+            </button>
+            <button id="nav-settings" class="flex-1 py-3 text-lg font-medium transition-colors duration-300 border-b-2 ${currentPage === 'settings' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-800'}">
+              設定
+            </button>
+          </div>
+          <div id="page-content"></div>
+          <p class="mt-8 text-center text-xs text-gray-400">
+            アプリケーションID: ${appId}<br />
+            ユーザーID: ${userId}
+          </p>
+        </div>
+      `;
+
+      // ナビゲーションボタンのイベントリスナー
+      document.getElementById('nav-input').addEventListener('click', () => changePage('input'));
+      document.getElementById('nav-history').addEventListener('click', () => changePage('history'));
+      document.getElementById('nav-settings').addEventListener('click', () => changePage('settings'));
+
+      renderCurrentPage();
+    };
+
+    const changePage = (page) => {
+      currentPage = page;
+      renderApp();
+    };
+    
+    // 現在のページコンテンツをレンダリングし、イベントリスナーを設定
+    const renderCurrentPage = () => {
+      const pageContent = document.getElementById('page-content');
+      if (!pageContent) return;
+
+      let html = '';
+      if (currentPage === 'input') {
+        html = renderInputPage();
+      } else if (currentPage === 'history') {
+        html = renderHistoryPage();
+      } else if (currentPage === 'settings') {
+        html = renderSettingsPage();
+      }
+      pageContent.innerHTML = html;
+
+      // 各ページ固有のイベントリスナーを設定
+      if (currentPage === 'input') {
+        const staffSelect = document.getElementById('staff-select');
+        const facilitySelect = document.getElementById('facility-select');
+        const paymentCountInput = document.getElementById('payment-count');
+        const workDateInput = document.getElementById('work-date-input');
+        const notesInput = document.getElementById('notes-input');
+        const savePaymentBtn = document.getElementById('save-payment-btn');
+        
+        staffSelect.addEventListener('change', updatePaymentCalculation);
+        facilitySelect.addEventListener('change', updatePaymentCalculation);
+        paymentCountInput.addEventListener('input', updatePaymentCalculation);
+        
+        savePaymentBtn.addEventListener('click', async () => {
+          if (!staffSelect.value || !workDateInput.value || !facilitySelect.value) {
+            showModal("スタッフ、施設、日付は必須です。");
+            return;
+          }
+          const paymentData = {
+            staffId: staffSelect.value,
+            workDate: serverTimestamp(),
+            workDateISO: workDateInput.value,
+            paymentCount: Number(paymentCountInput.value) || 0,
+            paymentAmount: tempPayment.paymentAmount || 0,
+            transportationCost: tempPayment.transportationCost || 0,
+            notes: notesInput.value,
+            facilityId: facilitySelect.value,
+          };
+          try {
+            const paymentsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/payments`);
+            await setDoc(doc(paymentsCollectionRef), paymentData);
+            showModal("支払いが記録されました！");
+            // フォームをリセット
+            staffSelect.value = '';
+            workDateInput.value = '';
+            paymentCountInput.value = '';
+            notesInput.value = '';
+            facilitySelect.value = '';
+            updatePaymentCalculation();
+          } catch (error) {
+            console.error("Error saving payment:", error);
+            showModal("支払いの記録中にエラーが発生しました。");
+          }
+        });
+      } else if (currentPage === 'history') {
+        document.getElementById('month-select').addEventListener('change', (e) => {
+          selectedMonth = e.target.value;
+          renderCurrentPage();
+        });
+        document.getElementById('export-csv-btn').addEventListener('click', () => {
+          const dataToExport = payments.filter(p => p.workDateISO?.startsWith(selectedMonth));
+          if (dataToExport.length === 0) {
+            showModal("エクスポートするデータがありません。");
+            return;
+          }
+          const staffNames = staffList.reduce((acc, s) => ({ ...acc, [s.id]: s.name }), {});
+          const groupedData = {};
+          dataToExport.forEach(p => {
+            const staffName = staffNames[p.staffId] || '不明';
+            if (!groupedData[staffName]) {
+              groupedData[staffName] = { 給与: 0, 交通費: 0 };
+            }
+            groupedData[staffName]['給与'] += p.paymentAmount || 0;
+            groupedData[staffName]['交通費'] += p.transportationCost || 0;
+          });
+          let content = 'スタッフ名,給与,交通費\n';
+          for (const staffName in groupedData) {
+            content += `${staffName},${groupedData[staffName]['給与']},${groupedData[staffName]['交通費']}\n`;
+          }
+          const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(blob);
+          link.download = `${selectedMonth}_payment_summary.csv`;
+          link.click();
+        });
+        document.getElementById('export-pdf-btn').addEventListener('click', () => {
+          showModal("PDF生成機能は現在開発中です。CSVでエクスポートしてください。");
+        });
+      } else if (currentPage === 'settings') {
+        document.getElementById('rate-settings-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const form = e.target;
+          const newSettings = {
+            sessionRate: Number(form.sessionRate.value),
+            transportationRate: Number(form.transportationRate.value),
+          };
+          try {
+            const settingsDocRef = doc(db, `artifacts/${appId}/users/${userId}/settings/general`);
+            await setDoc(settingsDocRef, newSettings);
+            rateSettings = newSettings;
+            showModal("単価設定が保存されました！");
+          } catch (error) {
+            console.error("Error saving settings:", error);
+            showModal("設定の保存中にエラーが発生しました。");
+          }
+        });
+        document.getElementById('staff-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const form = e.target;
+          const staffData = { name: form.staffName.value, address: form.staffAddress.value, registeredAt: serverTimestamp() };
+          try {
+            const staffCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/staffs`);
+            await setDoc(doc(staffCollectionRef), staffData);
+            showModal(`${staffData.name}さんがスタッフとして登録されました！`);
+            form.reset();
+          } catch (error) {
+            console.error("Error saving staff:", error);
+            showModal("スタッフの登録中にエラーが発生しました。");
+          }
+        });
+        document.getElementById('facility-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const form = e.target;
+          const facilityData = { name: form.facilityName.value, address: form.facilityAddress.value, registeredAt: serverTimestamp() };
+          try {
+            const facilitiesCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/facilities`);
+            await setDoc(doc(facilitiesCollectionRef), facilityData);
+            showModal(`${facilityData.name}が施設として登録されました！`);
+            form.reset();
+          } catch (error) {
+            console.error("Error saving facility:", error);
+            showModal("施設の登録中にエラーが発生しました。");
+          }
+        });
+      }
+    };
+    
+    // アプリケーション開始
+    window.onload = initializeFirebase;
+
+  </script>
+</body>
+</html>
